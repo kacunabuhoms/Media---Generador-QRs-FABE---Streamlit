@@ -1,328 +1,104 @@
-# -*- coding: utf-8 -*-
-"""
-Generador masivo de QRs con selector visual de contorno (borde)
-y consecutivo normal (sin ceros a la izquierda).
+import io
 
-Flujo:
-1) Muestra el link base y pide número inicial y final en UI
-2) Muestra 3 variantes de QR disminuyendo el borde
-3) Seleccionas una dando click en la imagen
-4) Genera todos los QRs con ese borde
-5) Guarda carpeta "QRs FABE" + Excel en la misma ruta del script
+import pandas as pd
+import streamlit as st
 
-Formato consecutivo:
-- Normal: 1, 2, 3, 500, etc.
+from github_history import GithubHistoryError, fetch_history, find_overlap, push_history
+from qr_generator import build_qr_image, generate_qrs_in_memory
 
-Requisitos:
-pip install qrcode[pil] pandas openpyxl pillow
-"""
+DEFAULT_BASE_URL = "https://www.benavides.com.mx/servicioalcliente/evaluacion?utm_source="
+BORDER_OPTIONS = [4, 2, 1]
 
-import sys
-from pathlib import Path
+GITHUB_REPO = "kacunabuhoms/Media---Generador-QRs-FABE---Streamlit"
+GITHUB_DATA_BRANCH = "data"
+GITHUB_EXCEL_PATH = "links_qr_fabe.xlsx"
 
-# ==== Validación de dependencias ====
-try:
-    import qrcode
-except ImportError:
-    print("Falta la librería 'qrcode'. Instala con: pip install qrcode[pil]")
-    sys.exit(1)
+st.set_page_config(page_title="Generador QRs FABE")
+st.title("Generador QRs FABE")
 
-try:
-    import pandas as pd
-except ImportError:
-    print("Falta la librería 'pandas'. Instala con: pip install pandas")
-    sys.exit(1)
+if "history_df" not in st.session_state:
+    token = st.secrets["GITHUB_TOKEN"]
+    history_df, history_sha = fetch_history(GITHUB_REPO, GITHUB_DATA_BRANCH, GITHUB_EXCEL_PATH, token)
+    st.session_state.history_df = history_df
+    st.session_state.history_sha = history_sha
 
-try:
-    import openpyxl  # noqa: F401
-except ImportError:
-    print("Falta la librería 'openpyxl'. Instala con: pip install openpyxl")
-    sys.exit(1)
+base_url = st.text_input("Link base", value=DEFAULT_BASE_URL, key="base_url")
 
-try:
-    from PIL import Image, ImageTk
-except ImportError:
-    print("Falta PIL/Pillow. Instala con: pip install pillow")
-    sys.exit(1)
+col1, col2 = st.columns(2)
+start = col1.number_input("Número inicial", min_value=0, step=1, value=0, key="start")
+end = col2.number_input("Número final", min_value=0, step=1, value=0, key="end")
 
-import tkinter as tk
-from tkinter import messagebox
+border = st.radio(
+    "Contorno",
+    options=BORDER_OPTIONS,
+    format_func=lambda b: f"Contorno {b}",
+    horizontal=True,
+    key="border",
+)
 
+example_num = min(int(start), int(end))
+preview_link = f"{base_url}{example_num}"
+preview_img = build_qr_image(preview_link, border=border, box_size=8)
+st.image(preview_img, caption=f"Preview ({example_num})", width=220)
 
-# ==== Config ====
-BASE_URL = "https://www.benavides.com.mx/servicioalcliente/evaluacion?utm_source="
-BORDER_OPTIONS = [4, 2, 1]  # 3 variantes con menos contorno
+override = st.checkbox(
+    "Generar de todos modos (aunque ya se hayan usado esos IDs)",
+    key="override",
+)
 
+if st.button("Generar QRs", key="generate"):
+    overlap = find_overlap(st.session_state.history_df, int(start), int(end))
 
-def get_base_dir() -> Path:
-    try:
-        return Path(__file__).resolve().parent
-    except NameError:
-        return Path.cwd()
+    if not overlap.empty and not override:
+        detalle = ", ".join(
+            f"{row.numero} ({row.fecha_generacion})" for row in overlap.itertuples()
+        )
+        st.error(
+            f"Estos IDs ya se generaron antes: {detalle}. "
+            "Marca 'Generar de todos modos' para forzar."
+        )
+    else:
+        zip_bytes, records_df = generate_qrs_in_memory(int(start), int(end), border, base_url)
 
+        st.session_state.last_zip = zip_bytes
+        st.session_state.last_records_df = records_df
 
-def build_qr_image(data: str, border: int, box_size: int = 10) -> Image.Image:
-    qr = qrcode.QRCode(
-        version=None,  # auto
-        error_correction=qrcode.constants.ERROR_CORRECT_M,
-        box_size=box_size,
-        border=border,
+        updated_history = pd.concat([st.session_state.history_df, records_df], ignore_index=True)
+
+        try:
+            new_sha = push_history(
+                updated_history,
+                st.session_state.history_sha,
+                GITHUB_REPO,
+                GITHUB_DATA_BRANCH,
+                GITHUB_EXCEL_PATH,
+                st.secrets["GITHUB_TOKEN"],
+                message=f"Genera QRs {int(start)}-{int(end)}",
+            )
+            st.session_state.history_df = updated_history
+            st.session_state.history_sha = new_sha
+            st.success(f"Se generaron {len(records_df)} QRs y se actualizó el historial en GitHub.")
+        except GithubHistoryError as error:
+            st.error(
+                f"Los QRs se generaron pero no se pudo actualizar el historial en GitHub: {error}"
+            )
+
+if "last_zip" in st.session_state:
+    st.download_button(
+        "Descargar ZIP de QRs",
+        data=st.session_state.last_zip,
+        file_name="qrs_fabe.zip",
+        mime="application/zip",
+        key="download_zip",
     )
-    qr.add_data(data)
-    qr.make(fit=True)
-    img = qr.make_image(fill_color="black", back_color="white")
-    if not isinstance(img, Image.Image):
-        img = img.convert("RGB")
-    return img
 
-
-def generate_all_qrs(start: int, end: int, border: int):
-    """
-    Genera QRs y Excel con:
-    - numero: entero normal
-    - link: BASE_URL + numero normal
-    """
-    if start > end:
-        start, end = end, start
-
-    base_dir = get_base_dir()
-    output_dir = base_dir / "QRs FABE"
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    records = []
-    total = (end - start) + 1
-
-    for num in range(start, end + 1):
-        link = f"{BASE_URL}{num}"
-
-        img = build_qr_image(link, border=border, box_size=10)
-        img_path = output_dir / f"{num}.png"
-        img.save(img_path)
-
-        records.append({"numero": num, "link": link})
-
-    df = pd.DataFrame(records, columns=["numero", "link"])
-    excel_path = base_dir / "links_qr_fabe.xlsx"
-    df.to_excel(excel_path, index=False)
-
-    return output_dir, excel_path, total
-
-
-class App:
-    def __init__(self, root: tk.Tk):
-        self.root = root
-        self.root.title("Generador QRs FABE - Selector de Contorno")
-
-        self.start_var = tk.StringVar()
-        self.end_var = tk.StringVar()
-
-        self.preview_images_tk = []  # mantener refs
-        self.preview_borders = BORDER_OPTIONS
-
-        self._build_number_input_ui()
-
-    # ---------------- UI 1: Captura de rango ----------------
-    def _build_number_input_ui(self):
-        self.clear_root()
-
-        frame = tk.Frame(self.root, padx=16, pady=16)
-        frame.pack(fill="both", expand=True)
-
-        title = tk.Label(frame, text="Rango de números", font=("Segoe UI", 14, "bold"))
-        title.pack(anchor="w", pady=(0, 6))
-
-        base_lbl_title = tk.Label(frame, text="Link base:", font=("Segoe UI", 10, "bold"))
-        base_lbl_title.pack(anchor="w")
-
-        base_lbl = tk.Label(
-            frame,
-            text=BASE_URL,
-            fg="#444444",
-            wraplength=760,
-            justify="left"
-        )
-        base_lbl.pack(anchor="w", pady=(0, 12))
-
-        row1 = tk.Frame(frame)
-        row1.pack(fill="x", pady=4)
-        tk.Label(row1, text="Número inicial:", width=15, anchor="w").pack(side="left")
-        tk.Entry(row1, textvariable=self.start_var).pack(side="left", fill="x", expand=True)
-
-        row2 = tk.Frame(frame)
-        row2.pack(fill="x", pady=4)
-        tk.Label(row2, text="Número final:", width=15, anchor="w").pack(side="left")
-        tk.Entry(row2, textvariable=self.end_var).pack(side="left", fill="x", expand=True)
-
-        hint = tk.Label(
-            frame,
-            text="El consecutivo se usará tal cual (ej. 1, 2, 3, 500...).",
-            fg="#666666"
-        )
-        hint.pack(anchor="w", pady=(10, 0))
-
-        btn = tk.Button(
-            frame,
-            text="Siguiente: elegir contorno",
-            command=self.on_numbers_next,
-            padx=10, pady=6
-        )
-        btn.pack(anchor="e", pady=(12, 0))
-
-    def on_numbers_next(self):
-        try:
-            start = int(self.start_var.get().strip())
-            end = int(self.end_var.get().strip())
-        except ValueError:
-            messagebox.showerror("Error", "Ingresa números enteros válidos.")
-            return
-
-        if start < 0 or end < 0:
-            messagebox.showerror("Error", "Usa números positivos.")
-            return
-
-        self.start = start
-        self.end = end
-
-        self._build_preview_ui()
-
-    # ---------------- UI 2: Previews clicables ----------------
-    def _build_preview_ui(self):
-        self.clear_root()
-        self.preview_images_tk = []
-
-        frame = tk.Frame(self.root, padx=16, pady=16)
-        frame.pack(fill="both", expand=True)
-
-        title = tk.Label(frame, text="Selecciona el espacio del contorno", font=("Segoe UI", 14, "bold"))
-        title.pack(anchor="w", pady=(0, 6))
-
-        base_lbl_title = tk.Label(frame, text="Link base:", font=("Segoe UI", 10, "bold"))
-        base_lbl_title.pack(anchor="w")
-
-        base_lbl = tk.Label(
-            frame,
-            text=BASE_URL,
-            fg="#444444",
-            wraplength=760,
-            justify="left"
-        )
-        base_lbl.pack(anchor="w", pady=(0, 10))
-
-        subtitle = tk.Label(
-            frame,
-            text="Haz click en la imagen que prefieras. Menos contorno = menos margen blanco.",
-            fg="#666666"
-        )
-        subtitle.pack(anchor="w", pady=(0, 12))
-
-        # Preview usando el número inicial como ejemplo
-        example_num = self.start if self.start <= self.end else self.end
-        example_link = f"{BASE_URL}{example_num}"
-
-        preview_note = tk.Label(
-            frame,
-            text=f"Ejemplo de preview con: {example_num}",
-            fg="#666666"
-        )
-        preview_note.pack(anchor="w", pady=(0, 8))
-
-        previews_row = tk.Frame(frame)
-        previews_row.pack()
-
-        for i, border in enumerate(self.preview_borders):
-            col = tk.Frame(previews_row, padx=10, pady=10, bd=1, relief="solid")
-            col.grid(row=0, column=i, padx=8, pady=8, sticky="n")
-
-            label_title = tk.Label(col, text=f"Variante {i+1}", font=("Segoe UI", 11, "bold"))
-            label_title.pack()
-
-            label_border = tk.Label(col, text=f"Contorno: {border}", fg="#444444")
-            label_border.pack(pady=(0, 8))
-
-            img = build_qr_image(example_link, border=border, box_size=8)
-            img = img.resize((220, 220))
-
-            img_tk = ImageTk.PhotoImage(img)
-            self.preview_images_tk.append(img_tk)
-
-            img_label = tk.Label(col, image=img_tk, cursor="hand2")
-            img_label.pack()
-
-            # Click en múltiples elementos del bloque
-            for w in (img_label, col, label_title, label_border):
-                w.bind("<Button-1>", lambda e, b=border: self.on_select_border(b))
-
-        back_btn = tk.Button(
-            frame,
-            text="Atrás",
-            command=self._build_number_input_ui
-        )
-        back_btn.pack(anchor="w", pady=(10, 0))
-
-        warn = tk.Label(
-            frame,
-            text="Tip: Si los QRs se imprimirán muy pequeños, elige un contorno mayor.",
-            fg="#666666"
-        )
-        warn.pack(anchor="w", pady=(10, 0))
-
-    # ---------------- Acción final ----------------
-    def on_select_border(self, border: int):
-        if not messagebox.askyesno(
-            "Confirmar variante",
-            f"Se generarán QRs con contorno = {border}.\n"
-            f"Rango: {self.start} a {self.end}\n\n¿Continuar?"
-        ):
-            return
-
-        try:
-            self.clear_root()
-            frame = tk.Frame(self.root, padx=16, pady=16)
-            frame.pack(fill="both", expand=True)
-
-            lbl = tk.Label(frame, text="Generando QRs...", font=("Segoe UI", 12))
-            lbl.pack(pady=10)
-
-            sub = tk.Label(
-                frame,
-                text="Esto creará la carpeta 'QRs FABE' y un Excel en la misma ruta del script.",
-                fg="#666666"
-            )
-            sub.pack()
-
-            self.root.update_idletasks()
-
-            output_dir, excel_path, total = generate_all_qrs(self.start, self.end, border)
-
-            messagebox.showinfo(
-                "Listo",
-                f"✅ Se generaron {total} QRs.\n\n"
-                f"📁 Carpeta: {output_dir}\n"
-                f"📄 Excel: {excel_path}\n\n"
-                f"Ejemplo link:\n{BASE_URL}{min(self.start, self.end)}"
-            )
-
-            # Reset
-            self.start_var.set("")
-            self.end_var.set("")
-            self._build_number_input_ui()
-
-        except Exception as e:
-            messagebox.showerror("Error", f"Ocurrió un error:\n{e}")
-            self._build_number_input_ui()
-
-    # ---------------- Helpers UI ----------------
-    def clear_root(self):
-        for widget in self.root.winfo_children():
-            widget.destroy()
-
-
-def main():
-    root = tk.Tk()
-    root.geometry("860x460")
-    App(root)
-    root.mainloop()
-
-
-if __name__ == "__main__":
-    main()
+if "last_records_df" in st.session_state:
+    excel_buffer = io.BytesIO()
+    st.session_state.last_records_df.to_excel(excel_buffer, index=False)
+    st.download_button(
+        "Descargar Excel de esta corrida",
+        data=excel_buffer.getvalue(),
+        file_name="links_qr_fabe.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="download_excel",
+    )
