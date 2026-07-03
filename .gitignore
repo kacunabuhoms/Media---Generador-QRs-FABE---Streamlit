@@ -4,3 +4,7 @@ CLAUDE.md
 QRs FABE/
 QRs FABE.zip
 docs/
+__pycache__/
+.pytest_cache/
+.superpowers/
+tests/
